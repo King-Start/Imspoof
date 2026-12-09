@@ -1,8 +1,4 @@
-import { createHash } from "node:crypto";
-import { and, eq, gt, isNull, lt } from "drizzle-orm";
 import type { Express, Request, Response } from "express";
-import { bridgeSessions } from "../drizzle/schema";
-import { getDb } from "./db";
 import {
   bearerToken,
   createBearerToken,
@@ -18,6 +14,7 @@ import {
   validateMappings,
   validatePluginScan,
 } from "./bridge-logic";
+import { getBridgeStore, hasDatabaseConfig, type BridgeSessionRow } from "./bridge-store";
 
 const APP_BASE = "/api/bridge";
 const RATE_WINDOW_MS = 60_000;
@@ -50,7 +47,7 @@ function rateLimited(req: Request, res: Response, action: string, limit: number)
   return false;
 }
 
-function publicSession(row: typeof bridgeSessions.$inferSelect) {
+function publicSession(row: BridgeSessionRow) {
   return {
     sessionId: row.id,
     status: row.status,
@@ -65,20 +62,21 @@ async function authenticateSession(
   req: Request,
   res: Response,
   side: Side,
-): Promise<typeof bridgeSessions.$inferSelect | null> {
-  const db = await getDb();
-  if (!db) {
-    res.status(503).json({ error: "Layanan pairing belum siap." });
-    return null;
-  }
+): Promise<BridgeSessionRow | null> {
+  const store = getBridgeStore();
   const token = bearerToken(req.headers.authorization);
   const sessionId = String(req.params.sessionId || "");
   if (!token || !sessionId) {
     res.status(401).json({ error: "Sesi tidak sah atau sudah berakhir." });
     return null;
   }
-  const rows = await db.select().from(bridgeSessions).where(eq(bridgeSessions.id, sessionId)).limit(1);
-  const row = rows[0];
+  let row: BridgeSessionRow | null;
+  try {
+    row = await store.findById(sessionId);
+  } catch {
+    res.status(503).json({ error: "Layanan pairing belum siap." });
+    return null;
+  }
   const storedHash = side === "app" ? row?.appTokenHash : row?.pluginTokenHash;
   if (!row || row.status !== "paired" || row.expiresAt.getTime() <= Date.now() || !storedHash || !matchesSecret(token, storedHash)) {
     res.status(401).json({ error: "Sesi tidak sah atau sudah berakhir." });
@@ -88,30 +86,54 @@ async function authenticateSession(
 }
 
 export function registerBridgeRoutes(app: Express): void {
-  app.get(`${APP_BASE}/health`, (_req, res) => {
-    res.json({ ok: true, service: "ispoofermotion-bridge" });
+  app.get(`${APP_BASE}/health`, async (_req, res) => {
+    const store = getBridgeStore();
+    const dbConfigured = hasDatabaseConfig();
+    let dbOk = false;
+    let dbError: string | null = null;
+    try {
+      await store.ping();
+      dbOk = true;
+    } catch (error) {
+      const e = error as { code?: string; cause?: { code?: string } };
+      dbError = String(e.cause?.code ?? e.code ?? (error instanceof Error ? error.message : "UNKNOWN"));
+    }
+    res.json({
+      ok: true,
+      service: "ispoofermotion-bridge",
+      storage: store.mode,
+      dbConfigured,
+      dbOk,
+      dbError,
+    });
   });
 
   app.post(`${APP_BASE}/sessions`, async (req, res) => {
     try {
       if (rateLimited(req, res, "start", START_LIMIT)) return;
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
-
+      const store = getBridgeStore();
       const now = Date.now();
-      await db.delete(bridgeSessions).where(lt(bridgeSessions.expiresAt, new Date(now - EXPIRED_RETENTION_MS)));
+      try {
+        await store.cleanupExpired(now, EXPIRED_RETENTION_MS);
+      } catch (error) {
+        console.warn("[bridge] failed to clean expired sessions:", (error as Error)?.message ?? error);
+      }
 
       const sessionId = createId();
       const pairingCode = createPairingCode();
       const appToken = createBearerToken();
       const expiresAt = new Date(now + PAIRING_WINDOW_MS);
-      await db.insert(bridgeSessions).values({
-        id: sessionId,
-        pairingCodeHash: hashSecret(pairingCode),
-        appTokenHash: hashSecret(appToken),
-        status: "waiting",
-        expiresAt,
-      });
+      try {
+        await store.insertWaitingSession({
+          id: sessionId,
+          pairingCodeHash: hashSecret(pairingCode),
+          appTokenHash: hashSecret(appToken),
+          expiresAt,
+        });
+      } catch (error) {
+        console.warn("[bridge] failed to create session:", (error as Error)?.message ?? error);
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       return res.status(201).json({ sessionId, pairingCode, appToken, expiresAt: expiresAt.toISOString() });
     } catch {
       return res.status(500).json({ error: "Tidak dapat membuat sesi pairing." });
@@ -120,13 +142,16 @@ export function registerBridgeRoutes(app: Express): void {
 
   app.get(`${APP_BASE}/app/:sessionId/status`, async (req, res) => {
     try {
-      const db = await getDb();
+      const store = getBridgeStore();
       const token = bearerToken(req.headers.authorization);
       const sessionId = String(req.params.sessionId || "");
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
       if (!token || !sessionId) return res.status(401).json({ error: "Sesi tidak sah atau sudah berakhir." });
-      const rows = await db.select().from(bridgeSessions).where(eq(bridgeSessions.id, sessionId)).limit(1);
-      const row = rows[0];
+      let row: BridgeSessionRow | null;
+      try {
+        row = await store.findById(sessionId);
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       if (!row || row.status === "revoked" || row.expiresAt.getTime() <= Date.now() || !matchesSecret(token, row.appTokenHash)) {
         return res.status(401).json({ error: "Sesi tidak sah atau sudah berakhir." });
       }
@@ -155,22 +180,17 @@ export function registerBridgeRoutes(app: Express): void {
       if (row.mappingsJson) return res.status(409).json({ error: "Selesaikan batch sebelumnya sebelum mengirim batch baru." });
       const mappings = validateMappings(req.body?.mappings);
       if (!mappings) return res.status(400).json({ error: `Mapping tidak valid. Maksimum ${MAX_MAPPINGS_PER_BATCH} pasangan ID unik.` });
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
+      const store = getBridgeStore();
       const batchId = createId();
       const sentAt = new Date();
       // Compare-and-set the empty pending slot so concurrent submitters cannot overwrite one another.
-      await db.update(bridgeSessions).set({ batchId, mappingsJson: JSON.stringify(mappings), sentAt, appliedAt: null })
-        .where(and(
-          eq(bridgeSessions.id, row.id),
-          eq(bridgeSessions.status, "paired"),
-          gt(bridgeSessions.expiresAt, new Date()),
-          isNull(bridgeSessions.batchId),
-          isNull(bridgeSessions.mappingsJson),
-        ));
-      const savedRows = await db.select({ batchId: bridgeSessions.batchId }).from(bridgeSessions)
-        .where(eq(bridgeSessions.id, row.id)).limit(1);
-      if (savedRows[0]?.batchId !== batchId) {
+      let reserved = false;
+      try {
+        reserved = await store.setPendingBatch(row.id, { batchId, mappingsJson: JSON.stringify(mappings), sentAt });
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
+      if (!reserved) {
         return res.status(409).json({ error: "Batch sebelumnya belum selesai atau sesi sudah berakhir." });
       }
       return res.status(202).json({ batchId, acceptedCount: mappings.length, sentAt: sentAt.toISOString() });
@@ -182,31 +202,28 @@ export function registerBridgeRoutes(app: Express): void {
   app.post(`${APP_BASE}/plugin/claim`, async (req, res) => {
     try {
       if (rateLimited(req, res, "claim", CLAIM_LIMIT)) return;
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
+      const store = getBridgeStore();
       const pairingCode = normalizePairingCode(req.body?.pairingCode);
       if (pairingCode.length !== 16) return res.status(400).json({ error: "Kode pairing tidak valid." });
-      const rows = await db.select().from(bridgeSessions).where(eq(bridgeSessions.pairingCodeHash, hashSecret(pairingCode))).limit(1);
-      const row = rows[0];
+      let row: BridgeSessionRow | null;
+      try {
+        row = await store.findByPairingCodeHash(hashSecret(pairingCode));
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       if (!row || row.status !== "waiting" || row.expiresAt.getTime() <= Date.now()) {
         return res.status(401).json({ error: "Kode salah, sudah dipakai, atau kedaluwarsa." });
       }
 
       const pluginToken = createBearerToken();
       const expiresAt = new Date(Date.now() + SESSION_WINDOW_MS);
-      await db.update(bridgeSessions).set({
-        status: "paired",
-        pluginTokenHash: hashSecret(pluginToken),
-        expiresAt,
-      }).where(and(
-        eq(bridgeSessions.id, row.id),
-        eq(bridgeSessions.status, "waiting"),
-        gt(bridgeSessions.expiresAt, new Date()),
-      ));
-
-      const claimedRows = await db.select().from(bridgeSessions).where(eq(bridgeSessions.id, row.id)).limit(1);
-      const claimed = claimedRows[0];
-      if (!claimed || claimed.status !== "paired" || !matchesSecret(pluginToken, claimed.pluginTokenHash || "")) {
+      let claimed: BridgeSessionRow | null;
+      try {
+        claimed = await store.claimWaiting(row.id, pluginToken, hashSecret(pluginToken), expiresAt);
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
+      if (!claimed) {
         return res.status(409).json({ error: "Kode pairing sudah digunakan." });
       }
       return res.json({ sessionId: claimed.id, pluginToken, expiresAt: claimed.expiresAt.toISOString() });
@@ -226,15 +243,13 @@ export function registerBridgeRoutes(app: Express): void {
       if (Buffer.byteLength(scanJson, "utf8") > 60_000) {
         return res.status(413).json({ error: "Hasil scan terlalu besar. Batasi hingga 500 aset dengan nama singkat." });
       }
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
+      const store = getBridgeStore();
       const scanId = createId();
-      await db.update(bridgeSessions).set({ scanId, scanJson, scannedAt: new Date(scan.scannedAt) })
-        .where(and(
-          eq(bridgeSessions.id, row.id),
-          eq(bridgeSessions.status, "paired"),
-          gt(bridgeSessions.expiresAt, new Date()),
-        ));
+      try {
+        await store.saveScan(row.id, { scanId, scanJson, scannedAt: new Date(scan.scannedAt) });
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       return res.status(202).json({ scanId, acceptedCount: scan.assets.length, scannedAt: new Date(scan.scannedAt).toISOString() });
     } catch {
       return res.status(500).json({ error: "Hasil scan Studio gagal disimpan." });
@@ -259,11 +274,13 @@ export function registerBridgeRoutes(app: Express): void {
       if (!row) return;
       const batchId = String(req.body?.batchId || "");
       if (!row.batchId || row.batchId !== batchId) return res.status(409).json({ error: "Batch tidak cocok atau sudah diselesaikan." });
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
+      const store = getBridgeStore();
       const appliedAt = new Date();
-      await db.update(bridgeSessions).set({ batchId: null, mappingsJson: null, appliedAt })
-        .where(and(eq(bridgeSessions.id, row.id), eq(bridgeSessions.batchId, batchId)));
+      try {
+        await store.clearBatch(row.id, batchId, appliedAt);
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       return res.json({ ok: true, appliedAt: appliedAt.toISOString() });
     } catch {
       return res.status(500).json({ error: "Tidak dapat menyelesaikan batch." });
@@ -272,15 +289,17 @@ export function registerBridgeRoutes(app: Express): void {
 
   app.delete(`${APP_BASE}/app/:sessionId`, async (req, res) => {
     try {
-      const db = await getDb();
-      if (!db) return res.status(503).json({ error: "Layanan pairing belum siap." });
+      const store = getBridgeStore();
       const token = bearerToken(req.headers.authorization);
       const sessionId = String(req.params.sessionId || "");
-      const rows = await db.select().from(bridgeSessions).where(eq(bridgeSessions.id, sessionId)).limit(1);
-      const row = rows[0];
+      let row: BridgeSessionRow | null;
+      try {
+        row = await store.findById(sessionId);
+      } catch {
+        return res.status(503).json({ error: "Layanan pairing belum siap." });
+      }
       if (!row || !token || !matchesSecret(token, row.appTokenHash)) return res.status(401).json({ error: "Sesi tidak sah." });
-      await db.update(bridgeSessions).set({ status: "revoked", pluginTokenHash: null, mappingsJson: null, batchId: null, scanId: null, scanJson: null, scannedAt: null })
-        .where(eq(bridgeSessions.id, sessionId));
+      await store.revoke(sessionId);
       return res.json({ ok: true });
     } catch {
       return res.status(500).json({ error: "Tidak dapat mengakhiri sesi." });

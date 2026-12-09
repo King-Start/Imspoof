@@ -7,11 +7,12 @@ let _db: ReturnType<typeof drizzle> | null = null;
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
-  if (!_db && process.env.DATABASE_URL) {
+  const url = process.env.DATABASE_URL || process.env.MYSQL_URL || process.env.MYSQL_PUBLIC_URL;
+  if (!_db && url) {
     try {
-      _db = drizzle(process.env.DATABASE_URL);
-    } catch {
-      console.warn("[Database] Failed to connect");
+      _db = drizzle(url);
+    } catch (error) {
+      console.warn("[Database] Failed to connect", (error as { code?: string }).code ?? "UNKNOWN");
       _db = null;
     }
   }
