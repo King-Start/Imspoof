@@ -60,6 +60,19 @@ describe("bridge pairing logic", () => {
     expect(validatePluginScan({ kind: "animation", assets: [{ id: "123", name: "bad", assetTypeName: "Animation" }] })).toBeNull();
     expect(validatePluginScan({ kind: "animation", assets: [{ id: "123456789", name: "bad", assetTypeName: "Image" }] })).toBeNull();
     expect(validatePluginScan({ kind: "animation", assets: [] })?.assets).toEqual([]);
+    // Roblox JSONEncode turns an empty Lua table into `{}`; must not be rejected.
+    expect(validatePluginScan({ kind: "both", assets: {} })?.assets).toEqual([]);
+    // ...and may emit an array as an object with numeric keys.
+    expect(validatePluginScan({
+      kind: "both",
+      assets: { 1: { id: "123456789", name: "Walk", assetTypeName: "Animation", confirmed: true } },
+    })?.assets).toEqual([{ id: "123456789", name: "Walk", assetTypeName: "Animation", confirmed: true }]);
+    // A short/invalid Place ID must not sink the whole scan.
+    expect(validatePluginScan({
+      kind: "both",
+      placeId: "123456",
+      assets: [{ id: "123456789", name: "Walk", assetTypeName: "Animation", confirmed: true }],
+    })?.placeId).toBeNull();
   });
 
   it("deduplicates scanned IDs within the same type but preserves type-specific candidates", () => {
