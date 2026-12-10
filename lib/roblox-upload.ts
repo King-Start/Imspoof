@@ -289,27 +289,105 @@ async function uploadRobloxAssetInternal(
     if (!isNumericUserId(creatorUserId)) throw new Error("Authenticated Roblox user ID is invalid.");
   }
 
-  const downloadUrl = new URL(`${ASSET_DELIVERY_ORIGIN}${ASSET_DOWNLOAD_PATH}`);
-  downloadUrl.searchParams.set("id", assetId);
-  downloadUrl.searchParams.set("expectedAssetType", assetType);
-  if (placeId) downloadUrl.searchParams.set("placeId", placeId);
-  const downloadHeaders: Record<string, string> = {};
+  const downloadHeaders: Record<string, string> = {
+    "User-Agent": "RobloxStudio/WinInet",
+    "Roblox-Browser-Asset-Request": "false",
+  };
+  if (placeId) downloadHeaders["Roblox-Place-Id"] = placeId;
+
+  let downloadResponse: Response | null = null;
+  let downloadedBytes: ArrayBuffer | null = null;
+  let lastStatus = 0;
+  let sawForbidden = false;
+  let malformedPayload = false;
+  const downloadUrls: string[] = [];
+
+  // Match the desktop client: first resolve the authorized place-aware CDN URL.
   if (placeId) {
-    downloadHeaders["Roblox-Place-Id"] = placeId;
-    downloadHeaders["User-Agent"] = "RobloxStudio/WinInet";
-    downloadHeaders["Roblox-Browser-Asset-Request"] = "false";
-  }
-  const downloadResponse = await requestWithRobloxSession(fetchImpl, downloadUrl.toString(), {
-    method: "GET",
-    headers: downloadHeaders,
-  }, cookieState, onCookieRotated);
-  if (!downloadResponse.ok) {
-    if (downloadResponse.status === 401 || downloadResponse.status === 403) {
-      throw new Error(
-        `Roblox menolak akses ke sumber ${assetType} (${downloadResponse.status}). Pastikan sesi akun Anda memang berhak memakai aset ini di place tersebut; aplikasi tidak melewati izin akses Roblox.`,
+    try {
+      const batchResponse = await requestWithRobloxSession(
+        fetchImpl,
+        `${ASSET_DELIVERY_ORIGIN}/v2/assets/batch`,
+        {
+          method: "POST",
+          headers: { ...downloadHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify([{ requestId: assetId, assetId: Number(assetId), placeId, serverPlaceId: placeId }]),
+        },
+        cookieState,
+        onCookieRotated,
       );
+      lastStatus = batchResponse.status;
+      if (batchResponse.status === 401 || batchResponse.status === 403) sawForbidden = true;
+      if (batchResponse.ok) {
+        const batchBody: unknown = await batchResponse.json().catch(() => null);
+        if (Array.isArray(batchBody)) {
+          const item = batchBody.map(asRecord).find((entry) => entry?.requestId === assetId);
+          const locations = Array.isArray(item?.locations) ? item.locations : [];
+          const location = locations.map(asRecord).find((entry) => typeof entry?.location === "string")?.location;
+          if (typeof location === "string") {
+            try {
+              const resolved = new URL(location, ASSET_DELIVERY_ORIGIN);
+              const host = resolved.hostname.toLowerCase();
+              if (resolved.protocol === "https:" && (host === "roblox.com" || host.endsWith(".roblox.com") || host.endsWith(".rbxcdn.com"))) {
+                downloadUrls.push(resolved.toString());
+              }
+            } catch { /* ignore unsafe resolver locations */ }
+          }
+        }
+      }
+    } catch { /* try the desktop direct-URL fallbacks below */ }
+  }
+
+  const encodedId = encodeURIComponent(assetId);
+  const expectedType = encodeURIComponent(assetType);
+  if (placeId) {
+    const encodedPlace = encodeURIComponent(placeId);
+    downloadUrls.push(
+      `${ASSET_DELIVERY_ORIGIN}/v1/asset?id=${encodedId}&placeId=${encodedPlace}`,
+      `${ASSET_DELIVERY_ORIGIN}/v1/asset/?id=${encodedId}&placeId=${encodedPlace}`,
+      `${ASSET_DELIVERY_ORIGIN}/v1/asset/?id=${encodedId}&expectedAssetType=${expectedType}&placeId=${encodedPlace}`,
+    );
+  }
+  downloadUrls.push(
+    `${ASSET_DELIVERY_ORIGIN}/v1/asset?id=${encodedId}`,
+    `${ASSET_DELIVERY_ORIGIN}/v1/asset/?id=${encodedId}`,
+    `${ASSET_DELIVERY_ORIGIN}/v1/asset/?id=${encodedId}&expectedAssetType=${expectedType}`,
+  );
+
+  for (const url of [...new Set(downloadUrls)]) {
+    try {
+      const isRobloxHost = isRobloxCookieHost(url);
+      const response = await requestWithRobloxSession(
+        fetchImpl,
+        url,
+        { method: "GET", headers: isRobloxHost ? downloadHeaders : {} },
+        cookieState,
+        onCookieRotated,
+      );
+      lastStatus = response.status;
+      if (response.status === 401 || response.status === 403) sawForbidden = true;
+      if (!response.ok) continue;
+      if (assetType === "Audio") {
+        const length = Number(response.headers.get("content-length"));
+        if (Number.isFinite(length) && length > MAX_AUDIO_BYTES) throw new Error("Audio source exceeds the 20 MB limit.");
+      }
+      const data = await response.arrayBuffer();
+      const candidateBytes = new Uint8Array(data);
+      if (assetType === "Audio" ? Boolean(detectAudioFormat(candidateBytes)) : isRobloxAnimationPayload(candidateBytes)) {
+        downloadResponse = response;
+        downloadedBytes = data;
+        break;
+      }
+      malformedPayload = true;
+    } catch (error) {
+      if (error instanceof Error && error.message === "Audio source exceeds the 20 MB limit.") throw error;
     }
-    throw new Error(`${assetType === "Audio" ? "Audio" : "Animation"} download failed (${downloadResponse.status}).`);
+  }
+
+  if (!downloadResponse || !downloadedBytes) {
+    if (malformedPayload) throw new Error(assetType === "Audio" ? "Downloaded asset is not a supported audio payload." : "Downloaded asset is not a Roblox animation payload.");
+    if (sawForbidden) throw new Error(`Roblox menolak akses ke sumber ${assetType} (403). Pastikan akun dan place hasil scan memiliki izin Roblox atas aset ini; fallback resmi Asset Delivery juga ditolak, aplikasi tidak melewati izin akses.`);
+    throw new Error(`${assetType === "Audio" ? "Audio" : "Animation"} download failed (${lastStatus || "network"}).`);
   }
 
   if (assetType === "Audio") {
@@ -322,12 +400,6 @@ async function uploadRobloxAssetInternal(
     }
   }
 
-  let downloadedBytes: ArrayBuffer;
-  try {
-    downloadedBytes = await downloadResponse.arrayBuffer();
-  } catch {
-    throw new Error(`${assetType === "Audio" ? "Audio" : "Animation"} download could not be read.`);
-  }
   const bytes = new Uint8Array(downloadedBytes);
 
   let fileContent: Blob;

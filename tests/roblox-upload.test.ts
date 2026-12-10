@@ -73,18 +73,16 @@ describe("uploadRobloxAnimation", () => {
 
     expect(result).toEqual({ assetId: COPIED_ID });
     expect(progress).toEqual(["download", "upload", "processing", "completed"]);
-    expect(requests.map(({ url }) => url)).toEqual([
-      "https://users.roblox.com/v1/users/authenticated",
-      "https://assetdelivery.roblox.com/v1/asset/?id=123456789&expectedAssetType=Animation&placeId=765432109",
-      "https://apis.roblox.com/assets/v1/assets",
-    ]);
+    expect(requests[1]?.url).toBe("https://assetdelivery.roblox.com/v2/assets/batch");
+    expect(requests.some(({ url }) => url === "https://assetdelivery.roblox.com/v1/asset/?id=123456789&placeId=765432109")).toBe(true);
+    expect(requests.at(-1)?.url).toBe("https://apis.roblox.com/assets/v1/assets");
     expect(headersFor(requests[0]!).get("cookie")).toBe(`.ROBLOSECURITY=${COOKIE}`);
     expect(headersFor(requests[1]!).get("cookie")).toBe(`.ROBLOSECURITY=${COOKIE}`);
     expect(headersFor(requests[1]!).get("roblox-place-id")).toBe("765432109");
     expect(headersFor(requests[1]!).get("user-agent")).toBe("RobloxStudio/WinInet");
     expect(headersFor(requests[1]!).get("roblox-browser-asset-request")).toBe("false");
-    expect(headersFor(requests[2]!).get("x-api-key")).toBe(API_KEY);
-    expect(headersFor(requests[2]!).get("cookie")).toBeNull();
+    expect(headersFor(requests.at(-1)!).get("x-api-key")).toBe(API_KEY);
+    expect(headersFor(requests.at(-1)!).get("cookie")).toBeNull();
   });
 
   it("rejects invalid IDs before making any request", async () => {
@@ -238,8 +236,8 @@ describe("uploadRobloxAsset Audio", () => {
       expect(headersFor(requests[1]!).get("roblox-place-id")).toBe("765432109");
       expect(headersFor(requests[1]!).get("user-agent")).toBe("RobloxStudio/WinInet");
       expect(headersFor(requests[1]!).get("roblox-browser-asset-request")).toBe("false");
-      expect(headersFor(requests[2]!).get("cookie")).toBeNull();
-      expect(headersFor(requests[2]!).get("x-api-key")).toBe(API_KEY);
+      expect(headersFor(requests.at(-1)!).get("cookie")).toBeNull();
+      expect(headersFor(requests.at(-1)!).get("x-api-key")).toBe(API_KEY);
       expect(requests[1]!.init?.headers).not.toHaveProperty("x-api-key");
     });
   }
@@ -300,6 +298,65 @@ describe("uploadRobloxAsset Audio", () => {
     ).rejects.toThrow("Audio source exceeds the 20 MB limit.");
     expect(bodyRead).toBe(false);
     expect(requests.some(({ url }) => url === "https://apis.roblox.com/assets/v1/assets")).toBe(false);
+  });
+
+  it("uses the place-aware batch resolver and never forwards credentials to its CDN URL", async () => {
+    const cdnUrl = "https://t1.rbxcdn.com/asset/audio.ogg";
+    const audio = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x01, 0x02]);
+    const { fetchImpl, requests } = createFetch((url) => {
+      if (url === "https://users.roblox.com/v1/users/authenticated") return jsonResponse({ id: 1234 });
+      if (url === "https://assetdelivery.roblox.com/v2/assets/batch") {
+        return jsonResponse([{ requestId: SOURCE_ID, locations: [{ location: cdnUrl }] }]);
+      }
+      if (url === cdnUrl) return new Response(audio.buffer, { status: 200 });
+      if (url === "https://apis.roblox.com/assets/v1/assets") {
+        return jsonResponse({ done: true, response: { assetId: COPIED_ID } });
+      }
+      throw new Error("Unexpected URL");
+    });
+
+    await expect(uploadRobloxAsset({
+      assetId: SOURCE_ID,
+      assetType: "Audio",
+      roblosecurity: COOKIE,
+      apiKey: API_KEY,
+      displayName: "Resolved audio",
+      placeId: "765432109",
+      fetchImpl,
+    })).resolves.toEqual({ assetId: COPIED_ID });
+
+    const batchRequest = requests.find(({ url }) => url.endsWith("/v2/assets/batch"))!;
+    const cdnRequest = requests.find(({ url }) => url === cdnUrl)!;
+    expect(headersFor(batchRequest).get("cookie")).toBe(`.ROBLOSECURITY=${COOKIE}`);
+    expect(headersFor(batchRequest).get("x-api-key")).toBeNull();
+    expect(headersFor(cdnRequest).get("cookie")).toBeNull();
+    expect(headersFor(cdnRequest).get("x-api-key")).toBeNull();
+  });
+
+  it("continues to the next direct Asset Delivery URL after a 403", async () => {
+    const fallbackUrl = "https://assetdelivery.roblox.com/v1/asset/?id=123456789&expectedAssetType=Audio&placeId=765432109";
+    const audio = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x01, 0x02]);
+    const { fetchImpl, requests } = createFetch((url) => {
+      if (url === "https://users.roblox.com/v1/users/authenticated") return jsonResponse({ id: 1234 });
+      if (url === "https://assetdelivery.roblox.com/v2/assets/batch") return jsonResponse({ error: "batch unavailable" }, 503);
+      if (url.startsWith("https://assetdelivery.roblox.com/v1/asset?id=") || url === "https://assetdelivery.roblox.com/v1/asset/?id=123456789&placeId=765432109") {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (url === fallbackUrl) return new Response(audio.buffer, { status: 200 });
+      if (url === "https://apis.roblox.com/assets/v1/assets") return jsonResponse({ done: true, response: { assetId: COPIED_ID } });
+      throw new Error("Unexpected URL");
+    });
+
+    await expect(uploadRobloxAsset({
+      assetId: SOURCE_ID,
+      assetType: "Audio",
+      roblosecurity: COOKIE,
+      apiKey: API_KEY,
+      displayName: "Fallback audio",
+      placeId: "765432109",
+      fetchImpl,
+    })).resolves.toEqual({ assetId: COPIED_ID });
+    expect(requests.some(({ url }) => url === fallbackUrl)).toBe(true);
   });
 
   it("explains when Roblox denies access to a private source ID", async () => {

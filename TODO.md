@@ -14,7 +14,8 @@
 ## Downloader follow-up
 - [x] Normalize Roblox cookie and persist `Set-Cookie` rotation; send cookie only to Roblox HTTPS hosts.
 - [x] Use `expectedAssetType` and scanned `placeId` in Asset Delivery request.
-- [ ] Port desktop batch resolver and full URL fallback matrix; add mocked Set-Cookie, fallback, and secret non-disclosure tests.
+- [x] Port place-aware Asset Delivery batch lookup and direct URL fallbacks; test CDN credential isolation and retry after a 403.
+- [ ] Add a dedicated mocked Set-Cookie rotation test and validate against an authorized Roblox place.
 - [ ] Validate against an authorized Roblox account/place; no live test or APK build has been performed yet.
 
 ## Pairing and batch UI follow-up
