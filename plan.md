@@ -66,3 +66,6 @@ Gunakan starter Expo Router/React Native/TypeScript, REST Express dan Drizzle ya
 
 ## Downloader fix status (2026-12-10)
 The Android upload flow now normalizes `.ROBLOSECURITY`, sends it only to HTTPS Roblox hosts, consumes `Set-Cookie` rotations, persists rotated cookies through SecureStore, retries one authenticated lookup after rotation, and requests Asset Delivery with `expectedAssetType` plus scanned `placeId`. Unit tests and TypeScript checks pass. The desktop batch resolver and full multi-URL fallback matrix still need to be ported and covered by rotation/privacy tests before calling private-source spoofing fully verified. This implementation does not bypass Roblox asset permissions.
+
+## Pairing code recovery
+A pending pairing code is stored in SecureStore, bound to its session ID, and removed when paired or when the session is ended. Native APKs require a configured HTTPS bridge origin; the app explains this when the field is empty. Bulk spoofing remains a separate queued feature because it creates multiple Roblox assets and needs an explicit user confirmation step.

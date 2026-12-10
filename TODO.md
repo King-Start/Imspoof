@@ -16,3 +16,8 @@
 - [x] Use `expectedAssetType` and scanned `placeId` in Asset Delivery request.
 - [ ] Port desktop batch resolver and full URL fallback matrix; add mocked Set-Cookie, fallback, and secret non-disclosure tests.
 - [ ] Validate against an authorized Roblox account/place; no live test or APK build has been performed yet.
+
+## Pairing and batch UI follow-up
+- [x] Persist the pending 10-minute pairing code securely and restore it only for the matching, unexpired session.
+- [x] Explain in-app that an active HTTPS bridge origin is required before a code can be created.
+- [ ] Add a confirmed sequential "Spoof all scanned IDs" queue with per-asset progress, deduplication, and permission-denied skips; current UI still requires choosing and spoofing one asset at a time.

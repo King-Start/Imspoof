@@ -18,7 +18,7 @@ import * as Clipboard from "expo-clipboard";
 import { StatusBar } from "expo-status-bar";
 import { ScreenContainer } from "@/components/screen-container";
 import { getApiBaseUrl } from "@/constants/oauth";
-import { readBridgeSession, readApiOrigin, writeApiOrigin, writeBridgeSession } from "@/lib/bridge-session";
+import { readBridgeSession, readApiOrigin, readPendingPairing, writeApiOrigin, writeBridgeSession, writePendingPairing } from "@/lib/bridge-session";
 import { readRobloxCredentials, writeRobloxCredentials, writeRotatedRobloxCookie, type RobloxCredentials } from "@/lib/roblox-credentials";
 import {
   createPairingSession,
@@ -176,15 +176,18 @@ export default function HomeScreen() {
   useEffect(() => {
     let mounted = true;
     void (async () => {
-      const [session, savedOrigin, secrets, savedMappings, savedHistory] = await Promise.all([
+      const [session, savedOrigin, secrets, savedMappings, savedHistory, pendingPairing] = await Promise.all([
         readBridgeSession(),
         readApiOrigin(),
         readRobloxCredentials(),
         AsyncStorage.getItem(MAPPINGS_KEY),
         AsyncStorage.getItem(HISTORY_KEY),
+        readPendingPairing(),
       ]);
       if (!mounted) return;
       if (session) setCredentials(session);
+      if (session && pendingPairing?.sessionId === session.sessionId && Date.parse(session.expiresAt) > Date.now()) setPairingCode(pendingPairing.code);
+      else if (pendingPairing) void writePendingPairing(null);
       if (savedOrigin) setApiOrigin(savedOrigin);
       setRobloxCredentials(secrets);
       try {
@@ -208,7 +211,10 @@ export default function HomeScreen() {
         const status = await getPairingStatus(credentials, apiOrigin || undefined);
         if (active) {
           setBridgeStatus(status);
-          if (status.status === "paired") setPairingCode("");
+          if (status.status !== "waiting") {
+            setPairingCode("");
+            void writePendingPairing(null);
+          }
         }
       } catch {
         if (active) setBridgeStatus((current) => current);
@@ -276,6 +282,7 @@ export default function HomeScreen() {
       const created = await createPairingSession(origin);
       const session = { sessionId: created.sessionId, appToken: created.appToken, expiresAt: created.expiresAt };
       await writeBridgeSession(session);
+      await writePendingPairing({ sessionId: session.sessionId, code: created.pairingCode });
       setCredentials(session);
       setPairingCode(created.pairingCode);
       setBridgeStatus({ sessionId: session.sessionId, status: "waiting", expiresAt: session.expiresAt, hasPendingBatch: false, sentAt: null, appliedAt: null });
@@ -314,6 +321,7 @@ export default function HomeScreen() {
     setBusy(true);
     try { await revokePairing(credentials, apiOrigin || undefined); } catch { /* remove local token even when offline */ }
     await writeBridgeSession(null);
+    await writePendingPairing(null);
     setCredentials(null);
     setBridgeStatus(null);
     setPairingCode("");
@@ -448,6 +456,7 @@ export default function HomeScreen() {
               <TouchableOpacity onPress={() => void saveOrigin()} style={styles.miniButton}><Text style={styles.miniButtonText}>SIMPAN</Text></TouchableOpacity>
               <TouchableOpacity onPress={() => void copy(apiOrigin, "Alamat server")} style={styles.miniButton}><Text style={styles.miniButtonText}>SALIN</Text></TouchableOpacity>
             </View>
+            {!apiOrigin.trim() ? <Text style={styles.warning}>Alamat HTTPS bridge belum diatur. Isi origin server yang aktif dan gunakan origin yang sama di plugin Studio; tanpa server, kode pairing tidak bisa dibuat.</Text> : null}
             {credentials ? (
               <View style={styles.sessionBox}>
                 <View style={styles.sessionTop}><View style={[styles.dot, { backgroundColor: statusColor }]} /><Text style={[styles.sessionStatus, { color: statusColor }]}>{paired ? "Plugin terpasang" : "Menunggu kode di Studio"}</Text></View>
