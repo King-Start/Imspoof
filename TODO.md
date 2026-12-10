@@ -10,3 +10,9 @@
 - [x] **Backend pairing dan scan plugin** — Route pairing HTTPS, claim kode, submit/pending/ack/revoke, dan route scan dibuat; secret hanya disimpan sebagai hash. Endpoint memvalidasi masa berlaku, ID, tipe, jumlah item, ukuran payload dan deduplikasi per tipe; revoke menghapus mapping dan payload scan. Migrasi additive kolom scan telah dibuat dan diterapkan. Test server bridge dan typecheck lulus.
 - [x] **Riwayat operasi** — Aplikasi mencatat jenis Animation/Audio, ID sumber → ID baru atau kegagalan, tanpa menyimpan cookie/API key dalam riwayat.
 - [ ] **Verifikasi Roblox Studio dan APK native** — Jalankan pairing, scan, transfer ID private yang memang dapat diakses, apply `AudioContent`/Animation dan pemeriksaan Undo History pada Roblox Studio. APK Personal Use/AAB belum dibangun; pemilik proyek menjalankan build native dari Dashboard setelah checkpoint dan memverifikasi hasil build.
+
+## Downloader follow-up
+- [x] Normalize Roblox cookie and persist `Set-Cookie` rotation; send cookie only to Roblox HTTPS hosts.
+- [x] Use `expectedAssetType` and scanned `placeId` in Asset Delivery request.
+- [ ] Port desktop batch resolver and full URL fallback matrix; add mocked Set-Cookie, fallback, and secret non-disclosure tests.
+- [ ] Validate against an authorized Roblox account/place; no live test or APK build has been performed yet.

@@ -1,5 +1,6 @@
 import { Platform } from "react-native";
 import * as SecureStore from "expo-secure-store";
+import { normalizeRobloxCookie } from "./roblox-session";
 
 export type RobloxCredentials = {
   cookie: string;
@@ -19,12 +20,12 @@ export async function readRobloxCredentials(): Promise<RobloxCredentials> {
     SecureStore.getItemAsync(API_KEY),
     SecureStore.getItemAsync(GROUP_KEY),
   ]);
-  return { cookie: cookie ?? "", apiKey: apiKey ?? "", groupId: groupId ?? "" };
+  return { cookie: normalizeRobloxCookie(cookie ?? ""), apiKey: apiKey ?? "", groupId: groupId ?? "" };
 }
 
 export async function writeRobloxCredentials(value: RobloxCredentials): Promise<void> {
   const normalized = {
-    cookie: value.cookie.trim().replace(/^\.ROBLOSECURITY=/i, ""),
+    cookie: normalizeRobloxCookie(value.cookie),
     apiKey: value.apiKey.trim(),
     groupId: value.groupId.replace(/\D/g, ""),
   };
@@ -52,4 +53,14 @@ export async function clearRobloxCredentials(): Promise<void> {
     SecureStore.deleteItemAsync(API_KEY),
     SecureStore.deleteItemAsync(GROUP_KEY),
   ]);
+}
+
+export async function writeRotatedRobloxCookie(cookie: string): Promise<void> {
+  const normalized = normalizeRobloxCookie(cookie);
+  if (!normalized) return;
+  if (Platform.OS === "web") {
+    webCredentials = { ...webCredentials, cookie: normalized };
+    return;
+  }
+  await SecureStore.setItemAsync(COOKIE_KEY, normalized);
 }

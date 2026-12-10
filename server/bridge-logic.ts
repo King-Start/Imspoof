@@ -72,28 +72,13 @@ export function validatePluginScan(input: unknown): PluginScan | null {
   if (!input || typeof input !== "object") return null;
   const body = input as Record<string, unknown>;
   if (body.kind !== "animation" && body.kind !== "audio" && body.kind !== "both") return null;
-  // Roblox's HttpService:JSONEncode serializes an empty Lua table as `{}` and
-  // may emit arrays as objects with numeric keys. Accept both shapes and
-  // validate each entry strictly instead of rejecting the whole scan.
-  const rawAssets: unknown = body.assets;
-  let assetList: unknown[];
-  if (Array.isArray(rawAssets)) {
-    assetList = rawAssets;
-  } else if (rawAssets !== null && typeof rawAssets === "object") {
-    assetList = Object.values(rawAssets as Record<string, unknown>);
-  } else {
-    return null;
-  }
-  if (assetList.length > MAX_SCAN_ASSETS) return null;
-  // An invalid Place ID / Game ID must not fail the whole scan; keep the
-  // candidates and treat the context as absent instead.
-  const placeIdRaw = body.placeId;
-  const gameIdRaw = body.gameId;
-  const placeId = placeIdRaw == null || placeIdRaw === "" ? null : normalizeId(placeIdRaw);
-  const gameId = gameIdRaw == null || gameIdRaw === "" ? null : normalizeId(gameIdRaw);
+  if (!Array.isArray(body.assets) || body.assets.length > MAX_SCAN_ASSETS) return null;
+  const placeId = body.placeId == null || body.placeId === "" ? null : normalizeId(body.placeId);
+  const gameId = body.gameId == null || body.gameId === "" ? null : normalizeId(body.gameId);
+  if ((body.placeId != null && body.placeId !== "" && !placeId) || (body.gameId != null && body.gameId !== "" && !gameId)) return null;
 
   const unique = new Map<string, ScannedAsset>();
-  for (const item of assetList) {
+  for (const item of body.assets) {
     if (!item || typeof item !== "object") return null;
     const asset = item as Record<string, unknown>;
     const id = normalizeId(asset.id);

@@ -1,3 +1,5 @@
+import { extractRotatedRobloxCookie, isRobloxCookieHost, normalizeRobloxCookie } from "./roblox-session";
+
 const ASSET_DELIVERY_ORIGIN = "https://assetdelivery.roblox.com";
 const USERS_ORIGIN = "https://users.roblox.com";
 const OPEN_CLOUD_ORIGIN = "https://apis.roblox.com";
@@ -30,6 +32,7 @@ interface RobloxUploadCommonOptions {
   /** Optional place ID from the scan that found the source asset. */
   placeId?: string;
   onProgress?: (progress: RobloxUploadProgress) => void;
+  onCookieRotated?: (cookie: string) => void | Promise<void>;
   /** Optional fetch replacement for tests or an explicitly controlled runtime. */
   fetchImpl?: typeof fetch;
 }
@@ -95,6 +98,25 @@ async function requestWith429Retries(
       throw new Error("Roblox request failed.");
     }
 
+    if (response.status !== 429) return response;
+    if (attempt === MAX_RETRIES) throw new Error("Roblox request was rate limited.");
+    await delay(RETRY_BASE_DELAY_MS * 2 ** attempt);
+  }
+  throw new Error("Roblox request failed.");
+}
+
+async function requestWithRobloxSession(fetchImpl: typeof fetch, url: string, init: RequestInit, state: { value: string }, onCookieRotated?: RobloxUploadCommonOptions["onCookieRotated"]): Promise<Response> {
+  let refreshed = false;
+  for (let attempt = 0; attempt <= MAX_RETRIES + 1; attempt += 1) {
+    const headers = new Headers(init.headers);
+    if (isRobloxCookieHost(url)) headers.set("Cookie", `.ROBLOSECURITY=${state.value}`);
+    else headers.delete("Cookie");
+    const response = await fetchImpl(url, { ...init, headers });
+    const rotated = extractRotatedRobloxCookie(response.headers);
+    const changed = Boolean(rotated && rotated !== state.value);
+    if (rotated) state.value = rotated;
+    if (changed) await onCookieRotated?.(state.value);
+    if (response.status === 401 && changed && !refreshed) { refreshed = true; continue; }
     if (response.status !== 429) return response;
     if (attempt === MAX_RETRIES) throw new Error("Roblox request was rate limited.");
     await delay(RETRY_BASE_DELAY_MS * 2 ** attempt);
@@ -239,6 +261,7 @@ async function uploadRobloxAssetInternal(
     placeId,
     onProgress,
     fetchImpl = fetch,
+    onCookieRotated,
     assetType,
   } = options;
   const displayName = sanitizeDisplayName(options.displayName);
@@ -251,18 +274,13 @@ async function uploadRobloxAssetInternal(
     throw new Error("Place ID must contain 7 to 20 digits.");
   }
   if (!displayName) throw new Error("Display name is required.");
-  if (!roblosecurity || !apiKey) throw new Error("Roblox credentials are required.");
-
-  const cookieHeader = `.ROBLOSECURITY=${roblosecurity}`;
+  const cookieState = { value: normalizeRobloxCookie(roblosecurity) };
+  if (!cookieState.value || !apiKey) throw new Error("Roblox credentials are required.");
   emit(onProgress, "download");
 
   let creatorUserId = "";
   if (!groupId) {
-    const userResponse = await requestWith429Retries(
-      fetchImpl,
-      `${USERS_ORIGIN}${AUTHENTICATED_USER_PATH}`,
-      { method: "GET", headers: { Cookie: cookieHeader } },
-    );
+    const userResponse = await requestWithRobloxSession(fetchImpl, `${USERS_ORIGIN}${AUTHENTICATED_USER_PATH}`, { method: "GET" }, cookieState, onCookieRotated);
     if (!userResponse.ok) throw new Error(`Authenticated user lookup failed (${userResponse.status}).`);
     const user = asRecord(await readJson(userResponse));
     const userId = user?.id;
@@ -273,16 +291,18 @@ async function uploadRobloxAssetInternal(
 
   const downloadUrl = new URL(`${ASSET_DELIVERY_ORIGIN}${ASSET_DOWNLOAD_PATH}`);
   downloadUrl.searchParams.set("id", assetId);
-  const downloadHeaders: Record<string, string> = { Cookie: cookieHeader };
+  downloadUrl.searchParams.set("expectedAssetType", assetType);
+  if (placeId) downloadUrl.searchParams.set("placeId", placeId);
+  const downloadHeaders: Record<string, string> = {};
   if (placeId) {
     downloadHeaders["Roblox-Place-Id"] = placeId;
     downloadHeaders["User-Agent"] = "RobloxStudio/WinInet";
     downloadHeaders["Roblox-Browser-Asset-Request"] = "false";
   }
-  const downloadResponse = await requestWith429Retries(fetchImpl, downloadUrl.toString(), {
+  const downloadResponse = await requestWithRobloxSession(fetchImpl, downloadUrl.toString(), {
     method: "GET",
     headers: downloadHeaders,
-  });
+  }, cookieState, onCookieRotated);
   if (!downloadResponse.ok) {
     if (downloadResponse.status === 401 || downloadResponse.status === 403) {
       throw new Error(

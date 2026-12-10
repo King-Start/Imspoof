@@ -65,7 +65,3 @@ Thumbs.db
 
 # Webdev artifacts (checkpoint zips, migrations, etc.)
 .webdev/
-
-# Embedded pairing-session store (local dev / single-instance deploys)
-data/
-*.corrupt-*

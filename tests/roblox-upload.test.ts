@@ -75,7 +75,7 @@ describe("uploadRobloxAnimation", () => {
     expect(progress).toEqual(["download", "upload", "processing", "completed"]);
     expect(requests.map(({ url }) => url)).toEqual([
       "https://users.roblox.com/v1/users/authenticated",
-      "https://assetdelivery.roblox.com/v1/asset/?id=123456789",
+      "https://assetdelivery.roblox.com/v1/asset/?id=123456789&expectedAssetType=Animation&placeId=765432109",
       "https://apis.roblox.com/assets/v1/assets",
     ]);
     expect(headersFor(requests[0]!).get("cookie")).toBe(`.ROBLOSECURITY=${COOKIE}`);

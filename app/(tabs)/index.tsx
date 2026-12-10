@@ -19,7 +19,7 @@ import { StatusBar } from "expo-status-bar";
 import { ScreenContainer } from "@/components/screen-container";
 import { getApiBaseUrl } from "@/constants/oauth";
 import { readBridgeSession, readApiOrigin, writeApiOrigin, writeBridgeSession } from "@/lib/bridge-session";
-import { readRobloxCredentials, writeRobloxCredentials, type RobloxCredentials } from "@/lib/roblox-credentials";
+import { readRobloxCredentials, writeRobloxCredentials, writeRotatedRobloxCookie, type RobloxCredentials } from "@/lib/roblox-credentials";
 import {
   createPairingSession,
   getPairingStatus,
@@ -149,7 +149,6 @@ export default function HomeScreen() {
   const [uploadStatus, setUploadStatus] = useState("");
   const [history, setHistory] = useState<UploadHistoryItem[]>([]);
   const [notice, setNotice] = useState<Notice>(null);
-  const [pairingError, setPairingError] = useState("");
   const [busy, setBusy] = useState(false);
   const [ready, setReady] = useState(false);
   const exported = useMemo(() => mappings.map((row) => `${row.from} -> ${row.to}`).join("\n"), [mappings]);
@@ -283,11 +282,8 @@ export default function HomeScreen() {
       setScan(null);
       currentScanId.current = null;
       setNotice({ kind: "success", text: "Kode siap. Masukkan ke plugin Roblox Studio pada PC." });
-      setPairingError("");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Tidak dapat memulai pairing.";
-      setNotice({ kind: "error", text: message });
-      setPairingError(message);
+      setNotice({ kind: "error", text: error instanceof Error ? error.message : "Tidak dapat memulai pairing." });
     } finally { setBusy(false); }
   }
 
@@ -361,6 +357,7 @@ export default function HomeScreen() {
         groupId: groupId || undefined,
         placeId: sourcePlaceId.trim() || undefined,
         onProgress: (progress) => setUploadStatus(progressLabel(progress.status, sourceAssetType)),
+        onCookieRotated: writeRotatedRobloxCookie,
       });
       setUploadStatus(`Selesai: ${assetId} → ${result.assetId}`);
       addHistory({ id: `${Date.now()}`, sourceId: assetId, assetType: sourceAssetType, name, resultId: result.assetId, status: "completed", detail: "Asset baru berhasil dibuat lewat Open Cloud.", createdAt });
@@ -460,7 +457,6 @@ export default function HomeScreen() {
                 <Button label="Akhiri sesi" secondary onPress={() => void endPairing()} disabled={busy} />
               </View>
             ) : <Button label={busy ? "Membuat sesi…" : "Buat kode pairing"} onPress={() => void startPairing()} disabled={busy || !ready} />}
-            {pairingError ? <Text style={styles.inlineError}>{pairingError}</Text> : null}
             {busy ? <ActivityIndicator color={C.mint} style={styles.spinner} /> : null}
           </View>
 
@@ -572,7 +568,6 @@ const styles = StyleSheet.create({
   sessionStatus: { fontSize: 12, fontWeight: "700" }, pairCode: { color: C.mint, fontSize: 27, fontWeight: "800", letterSpacing: 2.2, textAlign: "center", paddingVertical: 5, fontVariant: ["tabular-nums"] },
   fieldWrap: { gap: 6 }, inputBox: { minHeight: 42, backgroundColor: C.raised, borderWidth: 1, borderColor: C.border, borderRadius: 11, color: C.text, fontSize: 13, paddingHorizontal: 10 },
   warning: { color: C.amber, fontSize: 11, lineHeight: 16 }, uploadStatus: { color: C.mint, fontSize: 12, lineHeight: 18 }, scanMeta: { color: C.amber, fontSize: 11 },
-  inlineError: { color: C.red, fontSize: 12, lineHeight: 17 },
   scanRow: { flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: C.raised, borderColor: C.border, borderWidth: 1, borderRadius: 11, paddingVertical: 9, paddingHorizontal: 10 },
   scanText: { flex: 1, gap: 3 }, selectButton: { paddingHorizontal: 11, paddingVertical: 9, borderRadius: 9, backgroundColor: "#20392F" }, selectButtonText: { color: C.mint, fontSize: 9, fontWeight: "800", letterSpacing: 1 },
   historyRow: { flexDirection: "row", backgroundColor: C.raised, borderRadius: 10, padding: 10 }, historyText: { flex: 1, gap: 3 }, historyTitle: { color: C.mint, fontSize: 12, fontWeight: "800" },
